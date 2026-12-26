@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      use_intel_runner:
+        description: "Build on a standard Intel Mac if the ARM runner pool is busy"
+        required: false
+        default: false
+        type: boolean
       bundle_id:
         description: "iOS Bundle Identifier (match P12 certificate)"
         required: false
@@ -123,6 +128,7 @@ jobs:
     uses: ./.github/workflows/ios.yml
     with:
       source_sha: ${{ needs.sync.outputs.build_sha }}
+      use_intel_runner: ${{ inputs.use_intel_runner || false }}
       bundle_id: ${{ inputs.bundle_id || 'com.example.piliplus' }}
 
   mark-built:
