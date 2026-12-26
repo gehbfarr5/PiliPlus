@@ -3,6 +3,10 @@ name: Build for iOS
 on:
   workflow_call:
     inputs:
+      source_sha:
+        description: "Commit selected by the upstream sync job"
+        required: false
+        type: string
       tag:
         description: "tag"
         required: false
@@ -29,6 +33,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           fetch-depth: 0
 
       - name: Setup flutter
@@ -46,8 +51,9 @@ jobs:
         run: lib/scripts/patch.ps1 iOS
 
       - name: Build iOS
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id || 'com.example.piliplus' }}
         run: |
-          BUNDLE_ID="${{ inputs.bundle_id || 'com.example.piliplus' }}"
           flutter build ios --release --no-codesign --dart-define-from-file=pili_release.json --no-pub
           /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${BUNDLE_ID}" ./build/ios/iphoneos/Runner.app/Info.plist
           ln -sf ./build/ios/iphoneos Payload
@@ -56,11 +62,11 @@ jobs:
           zip -r9 PiliPlus_ios_${{env.version}}.ipa Payload/Runner.app
 
       - name: Release
-        if: ${{ github.event.inputs.tag != '' }}
+        if: ${{ inputs.tag != '' }}
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.inputs.tag }}
-          name: ${{ github.event.inputs.tag }}
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
           files: |
             PiliPlus_ios_*.ipa
 

@@ -8,6 +8,11 @@ on:
         required: false
         default: true
         type: boolean
+      release_only:
+        description: "Use the scheduled release check (skip an already built release)"
+        required: false
+        default: false
+        type: boolean
       bundle_id:
         description: "iOS Bundle Identifier (match P12 certificate)"
         required: false
@@ -18,14 +23,20 @@ on:
     - cron: "0 4 * * *"
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
+
+concurrency:
+  group: sync-upstream-ios
+  cancel-in-progress: false
 
 jobs:
   sync:
     name: Sync with Upstream (bggRGjQaUbCoE/PiliPlus)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
+      build_sha: ${{ steps.merge.outputs.build_sha }}
       has_updates: ${{ steps.merge.outputs.has_updates }}
       should_build: ${{ steps.merge.outputs.should_build }}
       release_tag: ${{ steps.merge.outputs.release_tag }}
@@ -34,93 +45,99 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Merge Upstream / Check Release
         id: merge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_IOS: ${{ inputs.build_ios }}
+          RELEASE_ONLY: ${{ inputs.release_only }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/bggRGjQaUbCoE/PiliPlus.git || true
-          git fetch upstream main --tags
-          git fetch origin --tags || true
-
-          # Manual dispatch keeps the previous behavior: merge latest upstream main, build on request.
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "release_tag=manual" >> $GITHUB_OUTPUT
-            if [[ "${{ inputs.build_ios }}" != "true" ]]; then
-              echo "Manual dispatch with build_ios=false: nothing to do."
-              echo "has_updates=false" >> $GITHUB_OUTPUT
-              echo "should_build=false" >> $GITHUB_OUTPUT
-              exit 0
-            fi
-            LOCAL_HEAD=$(git rev-parse HEAD)
-            UPSTREAM_HEAD=$(git rev-parse upstream/main)
-            if git merge-base --is-ancestor "$UPSTREAM_HEAD" "$LOCAL_HEAD"; then
-              echo "Already up-to-date with upstream/main; building current HEAD (manual)."
-              echo "has_updates=false" >> $GITHUB_OUTPUT
-            else
-              echo "Merging new commits from upstream/main..."
-              git merge upstream/main -m "chore: sync upstream bggRGjQaUbCoE/PiliPlus main" || {
-                echo "Resolving merge conflicts by favoring our iOS 27 fix changes (-X ours)..."
-                git merge --abort || true
-                git merge -X ours upstream/main -m "chore: sync upstream bggRGjQaUbCoE/PiliPlus main (keep iOS 27 fixes)"
-              }
-              git push origin main
-              echo "has_updates=true" >> $GITHUB_OUTPUT
-            fi
-            echo "should_build=true" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          skip_build() {
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
             exit 0
-          fi
-
-          # Scheduled run: release-only builds (user decision 2026-10-22).
-          LATEST_TAG=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/bggRGjQaUbCoE/PiliPlus/releases/latest | jq -r '.tag_name')
-          if [[ -z "$LATEST_TAG" || "$LATEST_TAG" == "null" ]]; then
-            echo "Could not determine latest upstream release; skipping this run."
-            echo "has_updates=false" >> $GITHUB_OUTPUT
-            echo "should_build=false" >> $GITHUB_OUTPUT
-            echo "release_tag=" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-          echo "Latest upstream release: $LATEST_TAG"
-          echo "release_tag=$LATEST_TAG" >> $GITHUB_OUTPUT
-
-          if git rev-parse -q --verify "refs/tags/ipa-built-$LATEST_TAG" > /dev/null; then
-            echo "Release $LATEST_TAG was already built (fork tag ipa-built-$LATEST_TAG exists). Skipping."
-            echo "has_updates=false" >> $GITHUB_OUTPUT
-            echo "should_build=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          echo "New upstream release $LATEST_TAG: merging the release tag and building."
-          git merge "$LATEST_TAG" -m "chore: sync upstream release $LATEST_TAG" || {
-            echo "Resolving merge conflicts by favoring our iOS 27 fix changes (-X ours)..."
-            git merge --abort || true
-            git merge -X ours "$LATEST_TAG" -m "chore: sync upstream release $LATEST_TAG (keep iOS 27 fixes)"
           }
-          git push origin main
-          echo "has_updates=true" >> $GITHUB_OUTPUT
-          echo "should_build=true" >> $GITHUB_OUTPUT
+
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$BUILD_IOS" != true ]]; then
+            echo "Manual build disabled."
+            skip_build
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$RELEASE_ONLY" == true ]]; then
+            tag=$(gh api repos/bggRGjQaUbCoE/PiliPlus/releases/latest --jq '.tag_name')
+            if [[ -z "$tag" || "$tag" == null ]] || ! git check-ref-format "refs/tags/$tag"; then
+              echo "::error::Missing or invalid upstream release tag"
+              exit 1
+            fi
+            echo "Latest upstream release: $tag"
+            echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+            if git show-ref --verify --quiet "refs/tags/ipa-built-$tag"; then
+              echo "Release $tag was already built."
+              skip_build
+            fi
+            ref="refs/tags/$tag"
+            description="release $tag"
+          else
+            ref=refs/heads/main
+            description=main
+          fi
+
+          # Fetch only the requested ref. Build markers belong to the fork.
+          git fetch --no-tags https://github.com/bggRGjQaUbCoE/PiliPlus.git "$ref"
+          target=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          if git merge-base --is-ancestor "$target" HEAD; then
+            echo "Already up to date with $description."
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            # Keep both parents, but never let upstream replace the fork's workflows.
+            # --no-ff also stops a fast-forward from bypassing the restore.
+            if ! git merge --no-ff --no-commit "$target"; then
+              if ! git rev-parse --verify -q MERGE_HEAD >/dev/null || [[ -z "$(git ls-files -u)" ]]; then
+                exit 1
+              fi
+            fi
+            git restore --source=HEAD --staged --worktree -- .github/workflows/
+            if [[ -n "$(git ls-files -u)" ]]; then
+              echo "::error::Resolve source conflicts before building $description"
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+            git diff --cached --exit-code HEAD -- .github/workflows/
+            git commit -m "chore: sync upstream $description"
+            git push origin main
+            echo "has_updates=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "build_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
   build-ios:
     needs: sync
     if: ${{ needs.sync.outputs.should_build == 'true' }}
     uses: ./.github/workflows/ios.yml
     with:
+      source_sha: ${{ needs.sync.outputs.build_sha }}
       bundle_id: ${{ inputs.bundle_id || 'com.example.piliplus' }}
 
   mark-built:
     name: Mark Release as Built
     needs: [sync, build-ios]
-    if: ${{ needs.sync.outputs.release_tag != '' && needs.sync.outputs.release_tag != 'manual' }}
+    if: ${{ needs.sync.outputs.release_tag != '' }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Fork
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: ${{ needs.sync.outputs.build_sha }}
       - name: Tag built release
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag "ipa-built-${{ needs.sync.outputs.release_tag }}"
-          git push origin "ipa-built-${{ needs.sync.outputs.release_tag }}"
+        env:
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+        run: git push origin "HEAD:refs/tags/ipa-built-$RELEASE_TAG"
